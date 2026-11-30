@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>JARVIS HUD</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🤖</text></svg>">
+<style>
+:root{--c:#33e6ff;--c2:#ff3b3b;--bg:#02060a;color-scheme:dark;box-sizing:border-box}
+html,body{margin:0;height:100%;width:100%;overscroll-behavior:none;touch-action:manipulation;user-select:none;-webkit-user-select:none;background:var(--bg);overflow:hidden;font-family:"Courier New",ui-monospace,monospace;color:var(--c)}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;filter:saturate(.7) contrast(1.1) brightness(.9)}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:radial-gradient(circle,#06222e,#02060a);z-index:5;text-align:center;padding:24px}
+#start h1{margin:0;letter-spacing:.35em;font-size:28px;text-shadow:0 0 16px var(--c)}
+#start p{margin:0;opacity:.7;font-size:13px;max-width:320px;line-height:1.5}
+button{background:transparent;border:1px solid var(--c);color:var(--c);padding:12px 26px;font:inherit;letter-spacing:.2em;border-radius:4px;box-shadow:0 0 12px #33e6ff66 inset,0 0 12px #33e6ff44;cursor:pointer}
+#ctl{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom,0px) + 14px);display:none;justify-content:center;flex-wrap:wrap;gap:8px;padding:0 8px;z-index:4}
+#ctl button{padding:8px 10px;font-size:11px;letter-spacing:.1em;background:#02101acc}
+#ins{position:fixed;inset:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+#fsHint{display:none;color:#ffd27a;opacity:.9}
+#vrx{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);left:50%;transform:translateX(-50%);width:38px;height:38px;padding:0;display:none;align-items:center;justify-content:center;border-radius:50%;font-size:18px;letter-spacing:0;z-index:6;background:#02101acc}
+#inst{display:none}
+#msg{position:fixed;left:0;right:0;top:50%;text-align:center;margin-top:40px;font-size:13px;letter-spacing:.2em;z-index:3;pointer-events:none;text-shadow:0 0 8px var(--c)}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="c"></canvas>
+<div id="ins"></div>
+<div id="msg"></div>
+<div id="ctl"><button id="flip">FLIP CAM</button><button id="mic">MIC: OFF</button><button id="scan">SCAN</button><button id="vr">VR MODE</button></div>
+<button id="vrx" aria-label="Exit VR" title="Exit VR">&#10005;</button>
+<div id="start">
+  <h1>J.A.R.V.I.S</h1>
+  <p>Allow camera and microphone access. Hold the phone in front of your eyes, then say "scan" or tap SCAN. Use VR MODE for a headset.</p>
+  <p id="fsHint">iPhone Safari does not allow full screen. Tap Share, then Add to Home Screen, and open JARVIS from the home screen icon.</p>
+  <button id="go">INITIALIZE</button>
+  <button id="inst">INSTALL APP</button>
+</div>
+<script>
+const v=document.getElementById('v'),cv=document.getElementById('c'),g=cv.getContext('2d');
+const msg=document.getElementById('msg'),ctl=document.getElementById('ctl');
+let tilt=0,SW,SH,W,H,DPR,facing='environment',stream=null,t=0,scanT=-1,heading=null,batt='--',lastDet=0,speed=0;
+let vr=false,curMsg='',model=null,dets=[],detBusy=false,adn=0,started=false;
+let ins={t:0,r:0,b:0,l:0},VX=0,VY=0,VW=0,VH=0,micOK=true;
+let micLevel=0,speechOn=false,voiceUntil=0,an=null,anBuf=null,anStream=null,deferredInstall=null;
+const isAndroid=/Android/i.test(navigator.userAgent);
+const isIOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+// true = asli mic loudness (dusra mic stream kholta hai; phone pe voice recognition ke saath conflict kar sakta hai)
+// false = speech-activity meter (safe, recognition ko disturb nahi karta)
+const REAL_LEVEL=false;
+const standalone=!!(navigator.standalone||matchMedia('(display-mode: standalone)').matches||matchMedia('(display-mode: fullscreen)').matches);
+const fsOK=!!(document.documentElement.requestFullscreen||document.documentElement.webkitRequestFullscreen);
+const C='#33e6ff',R='#ff3b3b';
+function rs(){DPR=window.devicePixelRatio||1;SW=innerWidth;SH=innerHeight;cv.width=SW*DPR;cv.height=SH*DPR;
+  const cs=getComputedStyle(document.getElementById('ins'));
+  ins={t:parseFloat(cs.paddingTop)||0,r:parseFloat(cs.paddingRight)||0,b:parseFloat(cs.paddingBottom)||0,l:parseFloat(cs.paddingLeft)||0}}
+addEventListener('resize',rs);addEventListener('orientationchange',()=>setTimeout(rs,300));rs();
+(function(){
+  const fh=document.getElementById('fsHint');
+  if(standalone)return;
+  if(!fsOK){fh.textContent='iPhone Safari does not allow full screen. Tap Share, then Add to Home Screen, and open JARVIS from the home screen icon.';fh.style.display='block'}
+  else if(isAndroid){fh.textContent='For app-style full screen: Chrome menu, Install app (or Add to Home screen), then open JARVIS from its icon.';fh.style.display='block'}
+})();
+addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredInstall=e;if(!standalone)document.getElementById('inst').style.display='block'});
+document.getElementById('inst').onclick=async()=>{
+  if(!deferredInstall)return;
+  deferredInstall.prompt();try{await deferredInstall.userChoice}catch(e){}
+  deferredInstall=null;document.getElementById('inst').style.display='none';
+};
+if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
+
+async function cam(first){
+  try{
+    if(stream)stream.getTracks().forEach(x=>x.stop());
+    let s;
+    if(first){
+      // camera + mic ek hi prompt me; mic fail ho to sirf camera
+      try{s=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing},audio:true});micOK=true}
+      catch(e){micOK=false;s=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing},audio:false})}
+      // speech recognition ko mic chahiye, isliye audio track chhod do
+      s.getAudioTracks().forEach(x=>{x.stop();s.removeTrack(x)});
+    }else s=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing},audio:false});
+    stream=s;
+    v.srcObject=stream;v.style.transform=facing==='user'?'scaleX(-1)':'none';
+    await v.play();
+  }catch(e){say('CAMERA ACCESS DENIED')}
+}
+
+// ---------- voice output (JARVIS bolta hai) ----------
+let speaking=false;
+function speak(s){
+  if(!('speechSynthesis' in window))return;
+  try{
+    const id=speak.n=(speak.n||0)+1;speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance(s);u.lang='en-GB';u.rate=1;u.pitch=.75;u.volume=1;
+    const vs=speechSynthesis.getVoices();
+    const mv=vs.find(x=>/en-GB/i.test(x.lang)&&/male|daniel|ryan/i.test(x.name))||vs.find(x=>/^en/i.test(x.lang));
+    if(mv)u.voice=mv;
+    speaking=true;clearTimeout(speak.t);speak.t=setTimeout(()=>speaking=false,12000);
+    u.onend=u.onerror=()=>{if(id===speak.n){clearTimeout(speak.t);speak.t=setTimeout(()=>speaking=false,700)}};
+    speechSynthesis.speak(u);
+  }catch(e){}
+}
+if('speechSynthesis' in window){speechSynthesis.getVoices();speechSynthesis.onvoiceschanged=()=>speechSynthesis.getVoices()}
+function say(s,sp,ms){
+  msg.textContent=s;curMsg=s;clearTimeout(say.t);
+  say.t=setTimeout(()=>{msg.textContent='';curMsg=''},ms||2500);
+  if(sp)speak(sp);
+}
+// objects ki ginti: {person:2, chair:1} -> "2 people, 1 chair"
+function countDets(){const c={};dets.forEach(d=>c[d.class]=(c[d.class]||0)+1);return c}
+function listCounts(c){return Object.keys(c).map(k=>c[k]+' '+(c[k]>1?(k==='person'?'people':k+'s'):k)).join(', ')}
+
+document.getElementById('go').onclick=async()=>{
+  document.getElementById('start').style.display='none';
+  ctl.style.display='flex';
+  started=true;goFS();sfx.boot();
+  speak('I am Jarvis. All systems online. How can I help you, sir?');
+  await cam(true);
+  if(!micOK)say('MIC BLOCKED: tap aA in the address bar, Website Settings, Microphone, Allow',null,7000);
+  else if(fsOK&&!standalone&&!document.fullscreenElement)say('TAP ANYWHERE FOR FULL SCREEN',null,3500);
+  if(navigator.getBattery)navigator.getBattery().then(b=>{const u=()=>batt=Math.round(b.level*100)+'%';u();b.onlevelchange=u});
+  const oe=e=>{if(e.beta!=null)tilt=e.beta-90;if(e.webkitCompassHeading!=null)heading=e.webkitCompassHeading;else if(e.alpha!=null)heading=(360-e.alpha)%360};
+  try{
+    if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission){
+      const p=await DeviceOrientationEvent.requestPermission();if(p==='granted')addEventListener('deviceorientation',oe);
+    }else addEventListener('deviceorientationabsolute',oe,true),addEventListener('deviceorientation',oe);
+  }catch(e){}
+  if(navigator.geolocation)navigator.geolocation.watchPosition(p=>speed=(p.coords.speed||0)*3.6,()=>{}, {enableHighAccuracy:true});
+  requestAnimationFrame(draw);
+  loadAI();
+  if(micOK&&(window.SpeechRecognition||window.webkitSpeechRecognition))setMic(true,false);
+};
+
+// ---------- sound effects (synth, no files) ----------
+let AC=null;
+function au(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)()}catch(e){}}if(AC&&AC.state==='suspended')AC.resume();return AC}
+function tone(f,d,type,vol,delay,f2){
+  const a=au();if(!a)return;
+  const o=a.createOscillator(),gn=a.createGain(),s0=a.currentTime+(delay||0);
+  o.type=type||'sine';o.frequency.setValueAtTime(f,s0);if(f2)o.frequency.exponentialRampToValueAtTime(f2,s0+d);
+  gn.gain.setValueAtTime(0.0001,s0);gn.gain.linearRampToValueAtTime(vol||.06,s0+.02);gn.gain.exponentialRampToValueAtTime(.0001,s0+d);
+  o.connect(gn);gn.connect(a.destination);o.start(s0);o.stop(s0+d+.05);
+}
+const sfx={
+  click:()=>tone(900,.06,'square',.03),
+  boot:()=>{tone(200,.9,'sawtooth',.04,0,1400);tone(1400,.15,'sine',.06,.9);tone(1900,.2,'sine',.06,1.05)},
+  scan:()=>tone(300,2.5,'sawtooth',.035,0,2200),
+  done:()=>{tone(1200,.12,'sine',.07);tone(1800,.18,'sine',.07,.13)},
+  ping:()=>tone(1500,.1,'triangle',.05),
+  vr:()=>tone(150,.6,'sawtooth',.05,0,900),
+  on:()=>{tone(700,.1,'sine',.07);tone(1100,.14,'sine',.07,.1)},
+  off:()=>{tone(1100,.1,'sine',.07);tone(600,.14,'sine',.07,.1)}
+};
+document.querySelectorAll('#ctl button').forEach(b=>b.addEventListener('click',()=>sfx.click()));
+
+// ---------- fullscreen ----------
+async function goFS(){
+  try{
+    const d=document.documentElement;
+    if(!document.fullscreenElement){
+      if(d.requestFullscreen)await d.requestFullscreen({navigationUI:'hide'});
+      else if(d.webkitRequestFullscreen)d.webkitRequestFullscreen();
+    }
+  }catch(e){}
+}
+addEventListener('fullscreenchange',()=>setTimeout(rs,300));
+
+// ---------- AI model loader (backend fallback, timeout, retry) ----------
+async function loadAI(tries=0){
+  if(typeof cocoSsd==='undefined'||typeof tf==='undefined'){say('AI LIBRARY BLOCKED - CHECK INTERNET / ADBLOCK',null,8000);return}
+  const t0=Date.now();
+  const iv=setInterval(()=>say('LOADING AI MODEL... '+Math.round((Date.now()-t0)/1000)+'s',null,1500),1000);
+  try{
+    try{await tf.setBackend(tries?'cpu':'webgl')}catch(e){await tf.setBackend('cpu')}
+    await tf.ready();
+    model=await Promise.race([cocoSsd.load({base:'mobilenet_v2'}),new Promise((_,rj)=>setTimeout(()=>rj(new Error('TIMEOUT')),90000))]);
+    clearInterval(iv);say('AI ONLINE','A I model online');
+  }catch(e){
+    clearInterval(iv);
+    if(tries<2){say('RETRYING AI LOAD ('+(tries+1)+'/2)...',null,2000);return loadAI(tries+1)}
+    say('AI LOAD FAILED: '+((e&&e.message)||e),null,8000);
+  }
+}
+function flipCam(){facing=facing==='user'?'environment':'user';cam()}
+document.getElementById('flip').onclick=flipCam;
+document.getElementById('scan').onclick=()=>startScan();
+async function runDet(){
+  if(!model||detBusy||v.readyState<2)return;
+  detBusy=true;
+  try{
+    // 20 objects tak, kam threshold (scan ke time aur kam) taaki ek saath kai cheeze pakdi jaayein
+    const n=dets.length;dets=await model.detect(v,20,scanT>=0?0.25:0.35);if(dets.length>n)sfx.ping();
+    if(scanT>=0){const c=countDets();for(const k in c)scanAcc[k]=Math.max(scanAcc[k]||0,c[k])}
+  }catch(e){}
+  detBusy=false;
+}
+function startScan(){scanT=0;scanAcc={};sfx.scan();say('SCANNING...','Analyzing surroundings')}
+
+// ---------- VR mode (split screen, headset ke liye) ----------
+async function setVR(on){
+  vr=on;sfx.vr();
+  ctl.style.display=on?'none':'flex';
+  msg.style.display=on?'none':'';
+  document.getElementById('vrx').style.display=on?'flex':'none';
+  try{
+    if(on){
+      await goFS();
+      if(screen.orientation&&screen.orientation.lock)await screen.orientation.lock('landscape');
+    }else{
+      if(screen.orientation&&screen.orientation.unlock)screen.orientation.unlock();
+    }
+  }catch(e){}
+  if(on)say(!document.fullscreenElement&&!standalone?'ADD TO HOME SCREEN FOR FULL SCREEN • TAP X TO EXIT':'ROTATE TO LANDSCAPE • TAP X OR DOUBLE TAP TO EXIT','V R mode on',5500);
+  else say('VR MODE OFF');
+}
+document.getElementById('vr').onclick=()=>setVR(true);
+document.getElementById('vrx').onclick=()=>setVR(false);
+let lastTap=0;
+addEventListener('pointerup',()=>{if(started&&!document.fullscreenElement)goFS();if(!vr)return;const n=Date.now();if(n-lastTap<400)setVR(false);lastTap=n});
+
+// ---------- voice input (mic control) ----------
+let rec=null,micOn=false,lastCmd=0,heard='',heardT=-9;
+function cmd(s){
+  if(speaking||Date.now()-lastCmd<1200)return;
+  const hit=()=>{lastCmd=Date.now();sfx.ping()};
+  if(/(mic|microphone|voice|listening).*(off|stop)|stop listening|mute/.test(s)){hit();setMic(false);speak('Microphone off.')}
+  else if(vr&&/exit|normal|close|stop|off|back/.test(s)){hit();setVR(false)}
+  else if(!vr&&/\bvr\b|v r|virtual|headset/.test(s)&&!/\boff\b/.test(s)){hit();setVR(true)}
+  else if(/full ?screen/.test(s)){hit();goFS();speak('Full screen')}
+  else if(/status|report|what do you see/.test(s)){hit();const l=listCounts(countDets());speak(l?'I can see '+l:'I do not see any objects right now.')}
+  else if(/scan|search|analy[sz]e/.test(s)){hit();startScan()}
+  else if(/flip|switch|camera/.test(s)){hit();flipCam();speak('Switching camera')}
+  else if(/time/.test(s)){hit();speak('The time is '+new Date().toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}))}
+  else if(/battery|power/.test(s)){hit();speak(batt==='--'?'Battery data is unavailable.':'Battery is at '+batt.replace('%',' percent'))}
+  else if(/jarvis|hello|\bhi\b|hey/.test(s)){hit();say('AT YOUR SERVICE, SIR','At your service, sir.')}
+}
+// ---------- mic level meter ----------
+async function startMeter(){
+  if(!REAL_LEVEL||anStream)return;
+  try{
+    anStream=await navigator.mediaDevices.getUserMedia({audio:true});
+    const a=au();const src=a.createMediaStreamSource(anStream);an=a.createAnalyser();an.fftSize=512;src.connect(an);anBuf=new Uint8Array(an.fftSize);
+  }catch(e){anStream=null;an=null}
+}
+function stopMeter(){if(anStream){anStream.getTracks().forEach(x=>x.stop());anStream=null}an=null}
+function updateMeter(){
+  const now=performance.now()/1000;let tgt=0;
+  if(micOn){
+    if(REAL_LEVEL&&an){an.getByteTimeDomainData(anBuf);let q=0;for(let i=0;i<anBuf.length;i++){const x=(anBuf[i]-128)/128;q+=x*x}tgt=Math.min(1,Math.sqrt(q/anBuf.length)*5)}
+    else if(speechOn||now<voiceUntil)tgt=.4+.55*Math.abs(Math.sin(now*11)*Math.sin(now*5.3+1));
+    else tgt=.05+.04*Math.sin(now*3);
+  }
+  micLevel+=(tgt-micLevel)*.3;
+}
+
+function setMic(on,byUser){
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition,mb=document.getElementById('mic');
+  if(!SR){say('VOICE INPUT NOT SUPPORTED IN THIS BROWSER');return}
+  micOn=on;mb.textContent='MIC: '+(on?'ON':'OFF');
+  if(rec){try{rec.onend=null;rec.stop()}catch(e){}}
+  if(on){
+    sfx.on();
+    let gesture=!!byUser; // iOS: start() sirf tap ke andar chalta hai
+    rec=new SR();rec.continuous=true;rec.interimResults=true;rec.lang='en-IN';
+    rec.onspeechstart=()=>{speechOn=true;voiceUntil=performance.now()/1000+1};
+    rec.onspeechend=()=>{speechOn=false};
+    rec.onresult=e=>{voiceUntil=performance.now()/1000+.9;for(let i=e.resultIndex;i<e.results.length;i++){if(e.results[i].isFinal){const s=e.results[i][0].transcript.toLowerCase().trim();heard=s;heardT=t;cmd(s)}}};
+    rec.onerror=e=>{
+      if(e.error==='service-not-allowed'){micOn=false;mb.textContent='MIC: OFF';say('TURN ON DICTATION: Settings, General, Keyboard, Enable Dictation',null,7000)}
+      else if(e.error==='not-allowed'){micOn=false;mb.textContent='MIC: OFF';
+        say(gesture?'MIC BLOCKED: tap aA in the address bar, Website Settings, Microphone, Allow':'TAP THE MIC BUTTON TO START LISTENING',null,6000)}
+    };
+    rec.onend=()=>{gesture=false;if(micOn)setTimeout(()=>{try{rec.start()}catch(e){}},300)};
+    try{rec.start()}catch(e){}
+    startMeter();
+  }else{sfx.off();speechOn=false;stopMeter()}
+}
+document.getElementById('mic').onclick=()=>{const on=!micOn;setMic(on,true);speak(on?'Microphone on. I am listening.':'Microphone off.')};
+
+// ---------- scene analysis ----------
+const ac=document.createElement('canvas');ac.width=64;ac.height=48;
+const ax2=ac.getContext('2d',{willReadFrequently:true});
+let scanAcc={};
+let prev=null,scene={lum:0,color:'--',motion:0};
+function cname(r,g2,b){const mx=Math.max(r,g2,b)/255,mn=Math.min(r,g2,b)/255,l=(mx+mn)/2,dl=mx-mn;
+ if(l<.12)return'BLACK';if(l>.88)return'WHITE';
+ const s=dl/(1-Math.abs(2*l-1));if(s<.18)return l<.4?'DARK GREY':'GREY';
+ let h;const rr=r/255,gg=g2/255,bb=b/255;
+ if(mx===rr)h=((gg-bb)/dl+6)%6;else if(mx===gg)h=(bb-rr)/dl+2;else h=(rr-gg)/dl+4;h*=60;
+ return h<15?'RED':h<45?'ORANGE':h<70?'YELLOW':h<165?'GREEN':h<200?'CYAN':h<255?'BLUE':h<290?'PURPLE':h<335?'PINK':'RED'}
+function analyze(){
+ if(v.readyState<2||!v.videoWidth)return;
+ ax2.drawImage(v,0,0,64,48);
+ const d=ax2.getImageData(0,0,64,48).data,gr=new Float32Array(3072);
+ let r=0,g3=0,b=0,m=0;
+ for(let i=0;i<3072;i++){const a=d[i*4],c=d[i*4+1],e=d[i*4+2];r+=a;g3+=c;b+=e;gr[i]=.3*a+.59*c+.11*e;if(prev)m+=Math.abs(gr[i]-prev[i])}
+ prev=gr;
+ scene={lum:(.3*r+.59*g3+.11*b)/3072/2.55,motion:Math.min(100,m/3072*4),color:cname(r/3072,g3/3072,b/3072)};
+}
+function map(b){
+  const vw=v.videoWidth,vh=v.videoHeight;if(!vw)return null;
+  const s=Math.max(VW/vw,VH/vh);
+  let x=b.x*s+(VW-vw*s)/2,y=b.y*s+(VH-vh*s)/2,w=b.width*s,h=b.height*s;
+  if(facing==='user')x=VW-x-w;
+  return{x:x+VX,y:y+VY,w,h};
+}
+function drawVideo(){
+  const vw=v.videoWidth,vh=v.videoHeight;if(!vw)return;
+  const s=Math.max(W/vw,H/vh);
+  g.save();
+  if(facing==='user'){g.translate(W,0);g.scale(-1,1)}
+  g.drawImage(v,(W-vw*s)/2,(H-vh*s)/2,vw*s,vh*s);
+  g.restore();
+}
+
+function arc(cx,cy,r,a0,a1,w,col){g.beginPath();g.arc(cx,cy,r,a0,a1);g.lineWidth=w;g.strokeStyle=col;g.stroke()}
+function glow(col,b){g.shadowColor=col;g.shadowBlur=b}
+function txt(s,x,y,sz,al,col){g.font=sz+'px "Courier New",monospace';g.textAlign=al||'left';g.fillStyle=col||C;g.fillText(s,x,y)}
+
+// ---------- HUD (W x H ke andar draw hota hai) ----------
+function drawHud(){
+  const cx=W/2,m=Math.min(W,H);
+  glow(C,8);g.strokeStyle=C;g.fillStyle=C;
+
+  // vignette
+  const gr=g.createRadialGradient(cx,H/2,m*.3,cx,H/2,Math.max(W,H)*.7);
+  gr.addColorStop(0,'rgba(0,20,30,0)');gr.addColorStop(1,'rgba(0,25,40,.55)');
+  g.shadowBlur=0;g.fillStyle=gr;g.fillRect(0,0,W,H);glow(C,8);
+
+  // corner brackets
+  const p=14,L=36;g.lineWidth=2;g.strokeStyle=C;
+  [[p,p,1,1],[W-p,p,-1,1],[p,H-p,1,-1],[W-p,H-p,-1,-1]].forEach(([x,y,dx,dy])=>{
+    g.beginPath();g.moveTo(x,y+dy*L);g.lineTo(x,y);g.lineTo(x+dx*L,y);g.stroke()});
+
+  // compass ribbon
+  const hd=heading==null?(t*10)%360:heading;
+  g.save();g.beginPath();g.rect(cx-m*.4,28,m*.8,34);g.clip();
+  for(let d=-60;d<=60;d+=5){
+    const deg=Math.round(hd+d),x=cx+d*(m*.4/60);
+    const major=((deg%15)+15)%15===0;
+    g.beginPath();g.moveTo(x,34);g.lineTo(x,major?48:41);g.lineWidth=1;g.strokeStyle=C;g.stroke();
+    if(major&&d%15===0||(major&&Math.abs(d)<60)){const dd=((deg%360)+360)%360;const n={0:'N',90:'E',180:'S',270:'W'}[dd];txt(n||dd,x,60,10,'center')}
+  }
+  g.restore();
+  g.beginPath();g.moveTo(cx,26);g.lineTo(cx-5,20);g.lineTo(cx+5,20);g.closePath();g.fillStyle=R;g.fill();g.fillStyle=C;
+  txt('HDG '+Math.round(hd)+'°',cx,16,11,'center');
+
+  // telemetry: ab top-right corner me, chhota, beech se door
+  const rx=W-14,ry=88;
+  txt('TELEMETRY',rx,ry-12,10,'right');
+  const rows=[['TIME',new Date().toLocaleTimeString('en-GB')],['BATT',batt],['SPEED',speed.toFixed(0)+' km/h'],['TILT',tilt.toFixed(0)+'°'],['LIGHT',scene.lum.toFixed(0)+'%'],['COLOR',scene.color],['MOTION',scene.motion.toFixed(0)+'%'],['OBJECTS',dets.length]];
+  rows.forEach((r2,i)=>{txt(r2[0],rx-78,ry+i*15,9,'right','rgba(51,230,255,.6)');txt(String(r2[1]),rx,ry+i*15,11,'right')});
+
+  txt(micOn?'● MIC LISTENING':'○ MIC OFF',16,80,10,'left',micOn?'#7dffb0':'rgba(51,230,255,.6)');
+  if(micLevel>.02){
+    // thermometer: tube + bulb, level upar chadhta hai (green -> yellow -> red)
+    const tx=26,ty=106,th=56,hw2=4,br=9,gap=Math.asin(hw2/br),by2=ty+th+br*Math.cos(gap)-1,yb=by2-br*Math.cos(gap);
+    const col=micLevel>.75?R:micLevel>.45?'#ffd27a':'#7dffb0';
+    g.shadowBlur=0;
+    // fill (bulb + tube)
+    g.fillStyle=col;glow(col,8);
+    g.beginPath();g.arc(tx,by2,br-3,0,Math.PI*2);g.fill();
+    const top=ty+hw2,hf=(yb-top)*Math.min(1,micLevel);
+    g.fillRect(tx-2,yb-hf,4,hf+3);
+    // outline
+    g.shadowBlur=0;g.lineWidth=1.5;g.strokeStyle='rgba(51,230,255,.85)';
+    g.beginPath();g.moveTo(tx-hw2,yb);g.lineTo(tx-hw2,top);g.arc(tx,top,hw2,Math.PI,0);g.lineTo(tx+hw2,yb);g.stroke();
+    g.beginPath();g.arc(tx,by2,br,-Math.PI/2+gap,3*Math.PI/2-gap);g.stroke();
+    // ticks
+    g.lineWidth=1;
+    for(let i=0;i<=4;i++){const y=yb-(yb-top)*i/4;g.beginPath();g.moveTo(tx+hw2+3,y);g.lineTo(tx+hw2+(i%2?6:9),y);g.stroke()}
+    txt(Math.round(micLevel*100)+'%',tx+hw2+14,top+8,10,'left',col);
+    txt('NOISE',tx+br+6,by2+3,9,'left','rgba(51,230,255,.6)');
+    glow(C,8);g.fillStyle=C;
+  }
+  if(heard&&t-heardT<4)txt('HEARD: "'+heard.slice(0,vr?12:26)+'"',16,94,9,'left','rgba(51,230,255,.85)');
+
+  // bottom waveform
+  const by=H-80,bw=m*.5;
+  g.beginPath();for(let i=0;i<=60;i++){const x=cx-bw/2+i*bw/60,y=by+Math.sin(i*.5+t*4)*6*Math.sin(i*.12+t)+Math.sin(i*1.3+t*7)*2;i?g.lineTo(x,y):g.moveTo(x,y)}
+  g.strokeStyle=C;g.lineWidth=1.5;g.stroke();
+  txt('J.A.R.V.I.S  •  ONLINE',cx,by+24,10,'center');
+
+  // object detections
+  dets.forEach((o,i)=>{
+    const b=map({x:o.bbox[0],y:o.bbox[1],width:o.bbox[2],height:o.bbox[3]});if(!b)return;
+    const k=Math.max(6,Math.min(18,b.w/3,b.h/3));
+    g.strokeStyle=C;g.lineWidth=2;glow(C,10);
+    [[b.x,b.y,1,1],[b.x+b.w,b.y,-1,1],[b.x,b.y+b.h,1,-1],[b.x+b.w,b.y+b.h,-1,-1]].forEach(([a2,c2,dx,dy])=>{g.beginPath();g.moveTo(a2,c2+dy*k);g.lineTo(a2,c2);g.lineTo(a2+dx*k,c2);g.stroke()});
+    arc(b.x+b.w/2,b.y+b.h/2,Math.max(4,Math.min(b.w,b.h)*.1),t*3+i,t*3+i+4,1.5,C);
+    const label=o.class.toUpperCase()+' '+Math.round(o.score*100)+'%';
+    g.font='12px "Courier New",monospace';
+    const tw=g.measureText(label).width+10,ly=b.y>26?b.y-22:b.y+4;
+    g.shadowBlur=0;g.fillStyle='rgba(51,230,255,.88)';g.fillRect(b.x,ly,tw,18);
+    txt(label,b.x+5,ly+13,12,'left','#02101a');
+    glow(C,8);
+  });
+
+  // scan sweep
+  if(scanT>=0){
+    const y=(scanT/2.5)*H;
+    const sg=g.createLinearGradient(0,y-60,0,y);sg.addColorStop(0,'rgba(51,230,255,0)');sg.addColorStop(1,'rgba(51,230,255,.35)');
+    g.shadowBlur=0;g.fillStyle=sg;g.fillRect(0,y-60,W,60);
+    g.fillStyle=C;g.fillRect(0,y,W,2);glow(C,8);
+    for(let i=0;i<12;i++){txt((Math.random()*255|0).toString(16).toUpperCase().padStart(2,'0')+(Math.random()*255|0).toString(16).toUpperCase(),20+(i*53)%(W-40),Math.max(0,y-Math.random()*100),9,'left','rgba(51,230,255,.7)')}
+  }
+
+  // VR me messages canvas par dikhte hain
+  if(vr&&curMsg){g.shadowBlur=0;txt(curMsg,cx,H*.62,12,'center')}
+}
+
+function draw(ts){
+  t=ts/1000;
+  g.setTransform(DPR,0,0,DPR,0,0);
+  g.clearRect(0,0,SW,SH);
+
+  updateMeter();
+  if(ts-lastDet>150){lastDet=ts;runDet();if(!(adn++%2))analyze()}
+  if(scanT>=0){
+    scanT+=1/60;
+    if(scanT>2.5){
+      scanT=-1;sfx.done();
+      const l=listCounts(scanAcc),total=Object.keys(scanAcc).reduce((a,k)=>a+scanAcc[k],0);
+      if(total)say(total+' OBJECT(S): '+l.toUpperCase(),'I can see '+l,5000);
+      else if(model)say('SCAN COMPLETE: NOTHING DETECTED','Nothing detected');
+      else say('AI MODEL NOT READY','A I model not ready');
+    }
+  }
+
+  if(!vr){
+    // notch / status bar ke neeche HUD
+    g.save();g.translate(ins.l,ins.t);
+    W=SW-ins.l-ins.r;H=SH-ins.t-ins.b;
+    VX=-ins.l;VY=-ins.t;VW=SW;VH=SH;
+    drawHud();g.restore();
+  }else{
+    g.fillStyle='#000';g.fillRect(0,0,SW,SH);
+    const ew=SW/2,hw=ew*.84;
+    // lens me upar/neeche/side ke edge kat jaate hain, isliye HUD beech ke safe area me
+    const ix=hw*.1,iy=SH*.16;
+    for(let i=0;i<2;i++){
+      g.save();
+      g.translate(i*ew+(ew-hw)/2,0);
+      g.beginPath();g.rect(0,0,hw,SH);g.clip();
+      W=hw;H=SH;
+      drawVideo();
+      g.translate(ix,iy);
+      W=hw-ix*2;H=SH-iy*2;
+      VX=-ix;VY=-iy;VW=hw;VH=SH;
+      drawHud();
+      g.restore();
+    }
+    g.shadowBlur=0;g.fillStyle='rgba(51,230,255,.35)';g.fillRect(SW/2-.5,0,1,SH);
+  }
+  requestAnimationFrame(draw);
+}
+</script>
+</body>
+</html>
